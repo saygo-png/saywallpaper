@@ -32,15 +32,17 @@
     pkgsFor = nixpkgs.lib.genAttrs (import systems) (system: import nixpkgs {inherit system;});
     eachSystem = f: nixpkgs.lib.genAttrs (import systems) (system: f system pkgsFor.${system});
   in {
-    packages = eachSystem (system: pkgs: let
+    lib.packagesFor = pkgs: let
       saywallpaper = pkgs.callPackage ./package.nix {
-        niceHaskell = niceHaskell.outputs.niceHaskell.${system};
+        niceHaskell = niceHaskell.lib.forPkgs pkgs;
         inherit saylandSrc;
       };
     in {
       inherit saywallpaper;
       default = saywallpaper;
-    });
+    };
+
+    packages = eachSystem (_system: self.lib.packagesFor);
 
     formatter = eachSystem (_system: pkgs: (treefmt-nix.lib.evalModule pkgs ./treefmt.nix).config.build.wrapper);
 
