@@ -70,11 +70,11 @@
     "saylandSrc": {
       "flake": false,
       "locked": {
-        "lastModified": 1796194608,
-        "narHash": "sha256-LFQBu3iUQbzCazkwt2TYyPeuRlj5jej0N8X+Rnm1rhA=",
+        "lastModified": 1796253178,
+        "narHash": "sha256-ltx+KHl02vOUNUOuxVrtOCmiKqT4rjLOXinyErPxs2M=",
         "owner": "saygo-png",
         "repo": "sayland",
-        "rev": "7d1637e9511e0a861c2423cdba0d8bf4c6cbb230",
+        "rev": "6f67f1ed329865f33e5d96f5aedf3a922acafc13",
         "type": "github"
       },
       "original": {
