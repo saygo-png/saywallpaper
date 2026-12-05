@@ -70,11 +70,11 @@
     "saylandSrc": {
       "flake": false,
       "locked": {
-        "lastModified": 1796253178,
-        "narHash": "sha256-ltx+KHl02vOUNUOuxVrtOCmiKqT4rjLOXinyErPxs2M=",
+        "lastModified": 1796440513,
+        "narHash": "sha256-42sqv7e00bRpWfwcA+402Ddc51CcAznIAmOWpLmM+zk=",
         "owner": "saygo-png",
         "repo": "sayland",
-        "rev": "6f67f1ed329865f33e5d96f5aedf3a922acafc13",
+        "rev": "650395c2f4f4c4d6004322d6a8c18166c1f20eea",
         "type": "github"
       },
       "original": {
@@ -100,11 +100,11 @@
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1795894162,
-        "narHash": "sha256-gd/ELBtxxNGVD6f4pGBsQw3E/Yd6u0qfbZHT2E7NGvQ=",
+        "lastModified": 1796276933,
+        "narHash": "sha256-E2C564piKu5af5zZVZh2xQjz/eH45Dj8o8xRGfzT5L0=",
         "owner": "numtide",
         "repo": "treefmt-nix",
-        "rev": "36bb2486e0426bb2b4bee60f62378aa45f8a74e2",
+        "rev": "6a8b297e5511e51b6da5b6c72de8ff85aba1dcaf",
         "type": "github"
       },
       "original": {
