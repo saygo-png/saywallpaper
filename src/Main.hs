@@ -1,46 +1,22 @@
-{-# LANGUAGE QuasiQuotes #-}
-
 {- HLINT ignore "Use camelCase" -}
 
 module Main (main) where
 
 import Config
-import Control.Concurrent
-import Control.Concurrent.STM (retry, stateTVar)
-import Control.Exception
+import Control.Concurrent.STM (TQueue, newTQueueIO, readTQueue, retry, writeTQueue)
 import Data.ByteString.Lazy qualified as BSL
-import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Relude
 import Sayland
+import System.IO (hClose)
 import System.Posix
-
-c :: forall a b. (Coercible a b) => a -> b
-c = coerce
 
 table :: ProtocolTable
 table = waylandTable <> wlr_layer_shell_unstable_v1Table
 
-data LayerPhase
-  = Idle
-  | AwaitingConfigure Zwlr_layer_surface_v1
-  | LayerConfigured Zwlr_layer_surface_v1
-
-phaseSurface :: LayerPhase -> Maybe Zwlr_layer_surface_v1
-phaseSurface Idle = Nothing
-phaseSurface (AwaitingConfigure s) = Just s
-phaseSurface (LayerConfigured s) = Just s
-
--- | Shared state between threads
-data SurfaceStates = SurfaceStates
-  { outputNames :: Set GlobalName
-  , layerPhase :: LayerPhase
-  , pendingBuffer :: Maybe Wl_buffer
-  , bufferAttached :: Bool
-  }
-
-hasAnyOutput :: SurfaceStates -> Bool
-hasAnyOutput = not . Set.null . (.outputNames)
+data LayerEvent
+  = Configure Word32
+  | Closed
 
 main :: IO ()
 main = do
@@ -53,12 +29,20 @@ main = do
 program :: FilePath -> Wayland Client ()
 program wallpaperPath = do
   ClientEnv env <- ask
-  stateVar <- newTVarIO $ SurfaceStates{outputNames = Set.empty, layerPhase = Idle, pendingBuffer = Nothing, bufferAttached = False}
 
-  -- Runs an STM transition against the shared state, then performs
-  -- whatever side effect that transition decided on.
-  let transact :: State SurfaceStates (Wayland Client ()) -> Wayland Client ()
-      transact action = join . atomically $ stateTVar stateVar (runState action)
+  let onEventDo :: (Message e) => (e -> Wayland Client ()) -> Wayland Client ()
+      onEventDo x = modifyIORef env.eventHandlers $ (:) $ EventHandler (const x)
+
+  outputs :: TVar (Set GlobalName) <- newTVarIO mempty
+  onEventDo $ \case
+    Event_wl_registry_global name iface _ | iface == getInterfaceName (Proxy @Wl_output) -> atomically $ modifyTVar' outputs (Set.insert name)
+    Event_wl_registry_global_remove name -> atomically $ modifyTVar' outputs (Set.delete name)
+    _ -> pass
+
+  layerEvents :: TQueue LayerEvent <- liftIO newTQueueIO
+  onEventDo $ \case
+    Event_zwlr_layer_surface_v1_configure serial _ _ -> atomically $ writeTQueue layerEvents (Configure serial)
+    Event_zwlr_layer_surface_v1_closed -> atomically $ writeTQueue layerEvents Closed
 
   wlDisplay <- getWlDisplay
   registry <- newObject wlDisplay Request_wl_display_get_registry
@@ -69,97 +53,61 @@ program wallpaperPath = do
 
   wl_shm <- bindToInterface registry
   wl_compositor <- bindToInterface registry
-  zwlr_layer_shell_V1 <- bindToInterface registry
+  zwlr_layer_shell_v1 <- bindToInterface registry
 
-  surface <- newObject wl_compositor $ \i -> Request_wl_compositor_create_surface i
+  wl_buffer <- loadWallpaper wl_shm wallpaperPath
 
-  -- wl_output is not bound as its not implemented in saywayland.
+  let waitForAnOutput :: Wayland Client ()
+      waitForAnOutput = atomically $ readTVar outputs >>= \o -> when (Set.null o) retry
 
-  let onEventDo :: (Message e) => (e -> Wayland Client ()) -> Wayland Client ()
-      onEventDo x = modifyIORef env.eventHandlers $ (:) $ EventHandler (const x)
+      createWallpaper :: Wayland Client (Wl_surface, Zwlr_layer_surface_v1)
+      createWallpaper = do
+        surface <- newObject wl_compositor Request_wl_compositor_create_surface
+        layerSurface <- newObject zwlr_layer_shell_v1 $ \i ->
+          Request_zwlr_layer_shell_v1_get_layer_surface i surface.wlid Nothing Enum_zwlr_layer_shell_v1_layer_background "wallpaper"
+        sendMsg layerSurface $ Request_zwlr_layer_surface_v1_set_size (fromIntegral bufferWidth) (fromIntegral bufferHeight)
+        sendMsg layerSurface $ Request_zwlr_layer_surface_v1_set_exclusive_zone (-1)
 
-  onEventDo $ \case
-    Event_wl_registry_global name iface _ | iface == getInterfaceName (Proxy @Wl_output) ->
-      transact $ do
-        modify $ \s -> s{outputNames = Set.insert (c name) s.outputNames}
-        pure pass
-    Event_wl_registry_global_remove name -> transact $ do
-      modify $ \s -> s{outputNames = Set.delete (c name) s.outputNames}
-      pure pass
-    _ -> pass
+        -- No buffer may be attached before the first configure. This empty commit asks for it.
+        sendMsg surface Request_wl_surface_commit
 
-  onEventDo $ \case
-    Event_zwlr_layer_surface_v1_configure serial _ _ -> transact $ do
-      gets (.layerPhase) >>= \case
-        AwaitingConfigure surf -> do
-          modify' $ \s -> s{layerPhase = LayerConfigured surf}
-          pure $ sendMsg surf (Request_zwlr_layer_surface_v1_ack_configure serial)
-        _ ->
-          pure pass
-    Event_zwlr_layer_surface_v1_closed -> transact $ do
-      oldPhase <- gets (.layerPhase)
-      modify' $ \s -> s{layerPhase = Idle, bufferAttached = False}
-      pure . forM_ (phaseSurface oldPhase) $ \surf ->
-        sendMsg surf Request_zwlr_layer_surface_v1_destroy
+        pure (surface, layerSurface)
 
-  initialGlobals <- readIORef env.globals
-
-  let onlyOutputs = Map.filter $ fst >>> (== getInterfaceName (Proxy @Wl_output))
-      outputsToSet x = Set.fromList . map fst $ Map.toList x
-      toOutputsSet x = onlyOutputs x & outputsToSet
-
-  putStrLn $ "[startup] globals entries seen: " <> show (length initialGlobals)
-  putStrLn $ "[startup] globals contents: " <> show initialGlobals
-  putStrLn $ "[startup] output globals: " <> show (onlyOutputs initialGlobals)
-  atomically $ modifyTVar' stateVar $ \s -> s{outputNames = s.outputNames <> toOutputsSet initialGlobals}
-
-  let reconcileStep :: Wayland Client ()
-      reconcileStep = do
-        action <- atomically $ do
-          s <- readTVar stateVar
-          case (hasAnyOutput s, s.layerPhase, s.pendingBuffer, s.bufferAttached) of
-            (True, Idle, _, _) -> pure createLayerSurface
-            (_, LayerConfigured _, Just buf, False) -> do
-              writeTVar stateVar s{bufferAttached = True}
-              pure (attachBuffer buf)
-            _ -> retry
-        putStrLn "[reconciler] woke up with an action, running it"
-        action
-        where
-          createLayerSurface :: Wayland Client ()
-          createLayerSurface = do
-            zwlrLayerSurface <- newObject zwlr_layer_shell_V1 $ \i -> Request_zwlr_layer_shell_v1_get_layer_surface i surface.wlid Nothing Enum_zwlr_layer_shell_v1_layer_background [wl|wallpaper|]
-
-            sendMsg zwlrLayerSurface $ Request_zwlr_layer_surface_v1_set_size (fromIntegral bufferWidth) (fromIntegral bufferHeight)
-            sendMsg zwlrLayerSurface $ Request_zwlr_layer_surface_v1_set_exclusive_zone $ -1
+      -- Answer every configure by showing the wallpaper, until the compositor closes the surface.
+      showUntilClosed :: Wl_surface -> Zwlr_layer_surface_v1 -> Wayland Client ()
+      showUntilClosed surface layerSurface =
+        atomically (readTQueue layerEvents) >>= \case
+          Configure serial -> do
+            sendMsg layerSurface $ Request_zwlr_layer_surface_v1_ack_configure serial
+            sendMsg surface $ Request_wl_surface_attach (Just wl_buffer.wlid) 0 0
             sendMsg surface Request_wl_surface_commit
-            atomically $ modifyTVar' stateVar $ \s -> s{layerPhase = AwaitingConfigure zwlrLayerSurface}
+            showUntilClosed surface layerSurface
+          Closed -> pass
 
-          attachBuffer :: Wl_buffer -> Wayland Client ()
-          attachBuffer buf = do
-            sendMsg surface $ Request_wl_surface_attach (Just buf.wlid) 0 0
-            sendMsg surface Request_wl_surface_commit
+      destroyWallpaper :: Wl_surface -> Zwlr_layer_surface_v1 -> Wayland Client ()
+      destroyWallpaper surface layerSurface = do
+        sendMsg layerSurface Request_zwlr_layer_surface_v1_destroy
+        sendMsg surface Request_wl_surface_destroy
 
-  putStrLn "[startup] forking reconciler"
-  liftIO . void . forkIO . runReaderT (putStrLn "[reconciler] thread started" >> forever reconcileStep) $ ClientEnv env
+  forever $ do
+    waitForAnOutput
+    (surface, layerSurface) <- createWallpaper
+    showUntilClosed surface layerSurface
+    destroyWallpaper surface layerSurface
 
-  let makeSharedMemoryObject = shmOpen poolName (ShmOpenFlags True True False True) (foldl' unionFileModes ownerWriteMode [ownerReadMode])
-      removeSharedMemoryObject _ = shmUnlink poolName
-      useSharedMemoryObject fileDescriptor =
-        usingReaderT (ClientEnv env) $ do
-          let frameSize = bufferWidth * bufferHeight * colorChannels
-          let poolSize = frameSize
-          liftIO . setFdSize fileDescriptor $ fromIntegral poolSize
+loadWallpaper :: Wl_shm -> FilePath -> Wayland Client Wl_buffer
+loadWallpaper wl_shm wallpaperPath = do
+  let frameSize = bufferWidth * bufferHeight * colorChannels
 
-          wl_shm_pool <- newObject wl_shm $ \i -> Request_wl_shm_create_pool i (c fileDescriptor) (c frameSize)
-          wl_buffer <- newObject wl_shm_pool $ \i -> Request_wl_shm_pool_create_buffer i 0 (c bufferWidth) (c bufferHeight) (c $ bufferWidth * colorChannels) colorFormat
+  -- Unlinked right away since the fd keeps the memory alive anyway.
+  fd <- liftIO $ shmOpen poolName (ShmOpenFlags True True False True) (unionFileModes ownerReadMode ownerWriteMode)
+  liftIO $ shmUnlink poolName
+  liftIO . setFdSize fd $ fromIntegral frameSize
 
-          fileHandle <- liftIO $ fdToHandle fileDescriptor
-          liftIO $ BSL.hPut fileHandle =<< readFileLBS wallpaperPath
-          hFlush fileHandle
+  wl_shm_pool <- newObject wl_shm $ \i -> Request_wl_shm_create_pool i fd frameSize
+  wl_buffer <- newObject wl_shm_pool $ \i ->
+    Request_wl_shm_pool_create_buffer i 0 bufferWidth bufferHeight (bufferWidth * colorChannels) colorFormat
 
-          atomically $ modifyTVar' stateVar $ \s -> s{pendingBuffer = Just wl_buffer}
-
-          untilDisconnected
-
-  liftIO . void $ bracket makeSharedMemoryObject removeSharedMemoryObject useSharedMemoryObject
+  image <- readFileLBS wallpaperPath
+  liftIO $ fdToHandle fd >>= \h -> BSL.hPut h image >> hClose h
+  pure wl_buffer
