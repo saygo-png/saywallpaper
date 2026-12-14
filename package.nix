@@ -8,7 +8,7 @@ niceHaskell.mkPackageNoIFD {
   dependencies = {
     sayland = niceHaskell.mkPackageNoIFD {
       src = saylandSrc;
-      cabal2nix = "${saylandSrc}/cabal.nix";
+      cabal2nix = "${saylandSrc}/nix/cabal.nix";
     };
   };
 }
